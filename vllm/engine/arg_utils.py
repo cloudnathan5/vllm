@@ -840,6 +840,8 @@ class EngineArgs:
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
+    qfura_adapter: str | None = LoadConfig.qfura_adapter
+    qfura_mode: Literal["merge", "runtime"] = LoadConfig.qfura_mode
 
     logits_processors: list[str | type[LogitsProcessor]] | None = (
         ModelConfig.logits_processors
@@ -1114,6 +1116,8 @@ class EngineArgs:
             "--shuffle-safetensors-files",
             **load_kwargs["shuffle_safetensors_files"],
         )
+        load_group.add_argument("--qfura-adapter", **load_kwargs["qfura_adapter"])
+        load_group.add_argument("--qfura-mode", **load_kwargs["qfura_mode"])
 
         # Attention arguments
         attention_kwargs = get_kwargs(AttentionConfig)
@@ -2162,6 +2166,8 @@ class EngineArgs:
             use_tqdm_on_load=self.use_tqdm_on_load,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
+            qfura_adapter=self.qfura_adapter,
+            qfura_mode=self.qfura_mode,
         )
 
     def create_speculative_config(

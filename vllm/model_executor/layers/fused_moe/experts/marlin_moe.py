@@ -94,6 +94,8 @@ def _fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    qfura_r1_eff: torch.Tensor | None = None,
+    qfura_r2_eff: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert hidden_states.ndim == 2
     M, K = hidden_states.size()
@@ -124,8 +126,20 @@ def _fused_marlin_moe(
 
     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
 
+    if qfura_r1_eff is not None:
+        from vllm.qfura.qfura_adapter import apply_moe_qfura_r
+
+        assert topk_ids is not None
+        gemm1_input = apply_moe_qfura_r(hidden_states, topk_ids, qfura_r1_eff)
+        gemm1_top_k = 1
+        gemm1_size_m = M * num_topk
+    else:
+        gemm1_input = hidden_states
+        gemm1_top_k = num_topk
+        gemm1_size_m = M
+
     intermediate_cache1 = ops.moe_wna16_marlin_gemm(
-        hidden_states,
+        gemm1_input,
         intermediate_cache1,
         w1,
         bias1,
@@ -138,10 +152,10 @@ def _fused_marlin_moe(
         num_tokens_post_padded,
         topk_weights,
         moe_block_size=block_size_m,
-        top_k=num_topk,
+        top_k=gemm1_top_k,
         mul_topk_weights=apply_router_weight_on_input,
         b_q_type=quant_type,
-        size_m=M,
+        size_m=gemm1_size_m,
         size_n=w13_num_shards * N,
         size_k=K,
         use_atomic_add=False,
@@ -172,11 +186,19 @@ def _fused_marlin_moe(
             expert_map=expert_map,
         )
 
+    if qfura_r2_eff is not None:
+        from vllm.qfura.qfura_adapter import apply_moe_qfura_r_flat
+
+        assert topk_ids is not None
+        gemm2_input = apply_moe_qfura_r_flat(intermediate_cache2, topk_ids, qfura_r2_eff)
+    else:
+        gemm2_input = intermediate_cache2
+
     if output is None:
         output = intermediate_cache3
 
     output = ops.moe_wna16_marlin_gemm(
-        intermediate_cache2,
+        gemm2_input,
         output,
         w2,
         bias2,
@@ -230,6 +252,8 @@ def fused_marlin_moe(
     output: torch.Tensor | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
+    qfura_r1_eff: torch.Tensor | None = None,
+    qfura_r2_eff: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """This function computes a Mixture of Experts (MoE) layer using two sets of
     weights, w1 and w2, and top-k gating mechanism.
@@ -357,6 +381,8 @@ def fused_marlin_moe(
         intermediate_cache2=intermediate_cache2,
         output=None,
         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
+        qfura_r1_eff=qfura_r1_eff,
+        qfura_r2_eff=qfura_r2_eff,
     ).view(-1, topk, K)
 
     if output is None:
@@ -792,6 +818,8 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
                 mul_topk_weights_in_gemm2=not hooked,
+                qfura_r1_eff=getattr(self, "_qfura_r1_eff", None),
+                qfura_r2_eff=getattr(self, "_qfura_r2_eff", None),
             )
             return
 

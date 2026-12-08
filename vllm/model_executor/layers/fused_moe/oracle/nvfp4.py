@@ -291,6 +291,19 @@ def select_nvfp4_moe_backend(
     requested_backend = (
         map_nvfp4_backend(runner_backend) if runner_backend != "auto" else None
     )
+    # QFuRA Mode 2 (runtime) requires a hooked MoE backend (VLLM_CUTLASS or MARLIN).
+    vllm_cfg = get_current_vllm_config()
+    if (
+        requested_backend is None
+        and vllm_cfg is not None
+        and getattr(vllm_cfg.load_config, "qfura_adapter", None)
+        and getattr(vllm_cfg.load_config, "qfura_mode", "merge") == "runtime"
+    ):
+        AVAILABLE_BACKENDS = [
+            b
+            for b in (NvFp4MoeBackend.VLLM_CUTLASS, NvFp4MoeBackend.MARLIN)
+            if b in AVAILABLE_BACKENDS
+        ]
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
 
     # Handle explicit moe_backend from user.

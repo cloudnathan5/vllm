@@ -530,6 +530,8 @@ def run_cutlass_moe_fp4(
     expert_map: torch.Tensor | None = None,
     *,
     activation_config: ApplyMoEActivationConfig | None = None,
+    qfura_r1_eff: torch.Tensor | None = None,
+    qfura_r2_eff: torch.Tensor | None = None,
 ) -> None:
     """MoE implementation for FP4 Inputs.
 
@@ -630,9 +632,23 @@ def run_cutlass_moe_fp4(
     )
 
     a = ops.shuffle_rows(a, a_map)
+    if qfura_r1_eff is not None:
+        from vllm.qfura.qfura_adapter import apply_moe_qfura_r_by_offsets
+
+        a = apply_moe_qfura_r_by_offsets(a, expert_offsets, qfura_r1_eff)
+        # Dynamic global activation scale for singular-value-scaled z1 = (x R) * S
+        a1_gscale_dyn = (
+            (448.0 * 6.0) / a.abs().amax().float().clamp_min(1e-6)
+        ).expand_as(a1_gscale).contiguous()
+        w1_alphas_eff = w1_alphas * (a1_gscale / a1_gscale_dyn)
+        a1_gscale_eff = a1_gscale_dyn
+    else:
+        a1_gscale_eff = a1_gscale
+        w1_alphas_eff = w1_alphas
+
     rep_a_fp4, rep_a_blockscale = ops.scaled_fp4_experts_quant(
         a,
-        a1_gscale,
+        a1_gscale_eff,
         expert_offsets,
         blockscale_offsets,
         num_topk,
@@ -646,14 +662,16 @@ def run_cutlass_moe_fp4(
         w1_fp4,
         rep_a_blockscale,
         w1_blockscale,
-        w1_alphas,
+        w1_alphas_eff,
         problem_sizes1,
         expert_offsets[:-1],
         blockscale_offsets[:-1],
     )
     del rep_a_fp4, rep_a_blockscale
-    if activation == MoEActivation.SILU and (
-        activation_config is None or activation_config.clamp_limit is None
+    if (
+        qfura_r2_eff is None
+        and activation == MoEActivation.SILU
+        and (activation_config is None or activation_config.clamp_limit is None)
     ):
         # Fused SiLU+Mul+NVFP4 quantization
         # Note: c2 workspace is no longer needed since SiLU is fused with quantization.
@@ -661,6 +679,7 @@ def run_cutlass_moe_fp4(
         int_fp4, int_blockscale = ops.silu_and_mul_scaled_fp4_experts_quant(
             c1, a2_gscale, expert_offsets, blockscale_offsets, num_topk
         )
+        w2_alphas_eff = w2_alphas
     else:
         apply_moe_activation(
             activation,
@@ -668,8 +687,20 @@ def run_cutlass_moe_fp4(
             c1,
             activation_config=activation_config,
         )
+        if qfura_r2_eff is not None:
+            from vllm.qfura.qfura_adapter import apply_moe_qfura_r_by_offsets
+
+            c2 = apply_moe_qfura_r_by_offsets(c2, expert_offsets, qfura_r2_eff)
+            a2_gscale_dyn = (
+                (448.0 * 6.0) / c2.abs().amax().float().clamp_min(1e-6)
+            ).expand_as(a2_gscale).contiguous()
+            w2_alphas_eff = w2_alphas * (a2_gscale / a2_gscale_dyn)
+            a2_gscale_eff = a2_gscale_dyn
+        else:
+            a2_gscale_eff = a2_gscale
+            w2_alphas_eff = w2_alphas
         int_fp4, int_blockscale = ops.scaled_fp4_experts_quant(
-            c2, a2_gscale, expert_offsets, blockscale_offsets, num_topk
+            c2, a2_gscale_eff, expert_offsets, blockscale_offsets, num_topk
         )
 
     ops.cutlass_fp4_moe_mm(
@@ -678,7 +709,7 @@ def run_cutlass_moe_fp4(
         w2_fp4,
         int_blockscale,
         w2_blockscale,
-        w2_alphas,
+        w2_alphas_eff,
         problem_sizes2,
         expert_offsets[:-1],
         blockscale_offsets[:-1],
@@ -832,6 +863,8 @@ class CutlassExpertsFp4(mk.FusedMoEExpertsModular):
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_map=expert_map,
             activation_config=self.activation_config,
+            qfura_r1_eff=getattr(self, "_qfura_r1_eff", None),
+            qfura_r2_eff=getattr(self, "_qfura_r2_eff", None),
         )
 
 

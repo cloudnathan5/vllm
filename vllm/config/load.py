@@ -123,6 +123,14 @@ class LoadConfig:
     load different files in a randomized order.
     Set to True to enable shuffling. Default is False.
     """
+    qfura_adapter: str | None = None
+    """Path to a QFuRA adapter directory or safetensors file
+    (e.g. ``adapter_model.safetensors``) to load alongside the base model."""
+    qfura_mode: Literal["merge", "runtime"] = "merge"
+    """How to apply ``--qfura-adapter``: ``merge`` folds the adapter into base
+    weights on-the-fly in memory at load time (zero inference overhead), while
+    ``runtime`` loads frozen ``L_q`` and executes ``R_eff`` live for sub-second
+    in-place adapter hot-swapping."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

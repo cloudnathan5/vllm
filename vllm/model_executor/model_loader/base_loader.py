@@ -177,6 +177,20 @@ class BaseModelLoader(ABC):
                     finalize_layerwise_processing(model, model_config)
 
                 process_weights_after_loading(model, model_config, target_device)
+                if (
+                    load_config.qfura_adapter
+                    and load_config.qfura_mode == "runtime"
+                    and getattr(self, "_qfura_store", None) is not None
+                ):
+                    from vllm.qfura.qfura_adapter import (
+                        install_qfura_runtime_adapters,
+                    )
+
+                    install_qfura_runtime_adapters(
+                        model, self._qfura_store, target_device
+                    )
+                if hasattr(self, "_qfura_store"):
+                    self._qfura_store = None
                 log_online_quantization_time(vllm_config)
             except Exception:
                 # The model runner logs the backends of a loaded model. A

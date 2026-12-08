@@ -572,7 +572,18 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        weights_iter = self.get_all_weights(model_config, model)
+        if self.load_config.qfura_adapter:
+            from vllm.qfura.qfura_adapter import QFuRAAdapterStore
+
+            self._qfura_store = QFuRAAdapterStore(self.load_config.qfura_adapter)
+            weights_iter = self._qfura_store.wrap_weights_iterator(
+                weights_iter, mode=self.load_config.qfura_mode
+            )
+        else:
+            self._qfura_store = None
+
+        loaded_weights = model.load_weights(weights_iter)
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
