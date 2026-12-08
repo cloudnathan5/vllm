@@ -480,10 +480,10 @@ def _apply_dense_r_eff(x: torch.Tensor, r_eff: torch.Tensor) -> torch.Tensor:
     orig_shape = x.shape
     x_2d = x.reshape(-1, orig_shape[-1])
     t = x_2d.shape[0]
-    # [n, T, b] @ [n, b, b] -> [n, T, b] -> [T, n*b]
-    x_nb = x_2d.view(t, n, b).transpose(0, 1)
+    # Contiguous [n, T, b] avoids strided-batched cuBLAS OOB reads on SM120 when batch_stride < row_stride.
+    x_nb = x_2d.view(t, n, b).transpose(0, 1).contiguous()
     y_nb = torch.bmm(x_nb, r_eff)
-    return y_nb.transpose(0, 1).reshape(orig_shape)
+    return y_nb.transpose(0, 1).contiguous().reshape(orig_shape)
 
 
 # ---------------------------------------------------------------------------
@@ -701,17 +701,17 @@ class QFuRAAdapterStore:
                 out_gu = l_gu_q
                 out_dn = l_dn_q
 
+            # Quantize [gate; up] jointly so gate_proj and up_proj share an identical
+            # weight_scale_2 (required by ModelOpt CUTLASS/FlashInfer/Marlin MoE kernels).
             for local_i, eid in enumerate(eids):
-                w_gate = out_gu[local_i, :inter, :]
-                w_up = out_gu[local_i, inter:, :]
-                w_down = out_dn[local_i]
-                for proj_name, w_proj in (
-                    ("gate_proj", w_gate),
-                    ("up_proj", w_up),
-                    ("down_proj", w_down),
+                p_gu, s_gu, s2_gu = quantize_nvfp4_modelopt(out_gu[local_i])
+                p_dn, s_dn, s2_dn = quantize_nvfp4_modelopt(out_dn[local_i])
+                for proj_name, p_u8, s_fp8, s2_f32 in (
+                    ("gate_proj", p_gu[:inter].contiguous(), s_gu[:inter].contiguous(), s2_gu),
+                    ("up_proj", p_gu[inter:].contiguous(), s_gu[inter:].contiguous(), s2_gu.clone()),
+                    ("down_proj", p_dn, s_dn, s2_dn),
                 ):
                     orig_dev = buffered[(eid, proj_name)]["weight"].device
-                    p_u8, s_fp8, s2_f32 = quantize_nvfp4_modelopt(w_proj)
                     base_key = f"{raw_prefix}.{eid}.{proj_name}"
                     yield f"{base_key}.weight", p_u8.to(orig_dev)
                     yield f"{base_key}.weight_scale", s_fp8.to(orig_dev)
@@ -914,13 +914,14 @@ class _QFuRAFusedDenseRuntimeWrapper(nn.Module):
 
         if self.same_block_shape:
             n, b = self._r_n, self._r_b
-            x_nb = x_2d.view(t, n, b).transpose(0, 1)  # [n, T, b]
-            x_rep = x_nb.unsqueeze(0).expand(p, n, t, b).reshape(p * n, t, b)
+            x_nb = x_2d.view(t, n, b).transpose(0, 1).contiguous()  # [n, T, b]
+            x_rep = x_nb.unsqueeze(0).expand(p, n, t, b).reshape(p * n, t, b).contiguous()
             r_flat = self.r_eff_stack.reshape(p * n, b, b)
             z_all = (
                 torch.bmm(x_rep, r_flat)
                 .view(p, n, t, b)
                 .permute(0, 2, 1, 3)
+                .contiguous()
                 .reshape(p, t, n * b)
             )
             outs = [F.linear(z_all[i], w_splits[i], b_splits[i]) for i in range(p)]
